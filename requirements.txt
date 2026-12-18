@@ -1,0 +1,1 @@
+Telethon>=1.38,<2.0\npython-dotenv>=1.0,<2.0\n
