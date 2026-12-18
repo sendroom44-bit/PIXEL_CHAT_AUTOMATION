@@ -147,9 +147,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("Добавь BOT_TOKEN в переменные окружения.")
-    if not ADMIN_USER_ID:
-        raise RuntimeError("Добавь ADMIN_USER_ID в переменные окружения.")
-
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
