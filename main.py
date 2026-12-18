@@ -13,13 +13,8 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 SESSION_NAME = os.getenv("SESSION_NAME", "pixel_chat_automation")
 
-# A deliberate per-command ceiling prevents accidental runaway sending.
-MAX_MESSAGES = 30
-MIN_DELAY = 0
-MAX_DELAY = 3600
-
 COMMAND_RE = re.compile(
-    r"^<soo=(\d+)(?:;\s*delay=(\d+(?:\.\d+)?))?>([\s\S]*?)</soo>$",
+    r"^<soo=(\\d+)(?:;\\s*delay=(\\d+(?:\\.\\d+)?))?>([\\s\\S]*?)</soo>$",
     re.IGNORECASE,
 )
 
@@ -41,12 +36,26 @@ def parse_command(text):
 
     if not message:
         raise ValueError("Текст внутри <soo> не должен быть пустым.")
-    if count < 1 or count > MAX_MESSAGES:
-        raise ValueError(f"Количество должно быть от 1 до {MAX_MESSAGES}.")
-    if delay < MIN_DELAY or delay > MAX_DELAY:
-        raise ValueError("Задержка должна быть от 0 до 3600 секунд.")
+    if count < 1:
+        raise ValueError("Количество должно быть положительным числом.")
+    if delay < 0:
+        raise ValueError("Задержка не может быть отрицательной.")
 
     return count, delay, message
+
+
+async def send_respecting_flood_wait(client, chat_id, message):
+    while True:
+        try:
+            await client.send_message(chat_id, message)
+            return
+        except FloodWaitError as exc:
+            wait_seconds = max(1, int(exc.seconds))
+            log.warning(
+                "Telegram попросил подождать %s сек.; соблюдаю ожидание.",
+                wait_seconds,
+            )
+            await asyncio.sleep(wait_seconds)
 
 
 async def main():
@@ -54,6 +63,7 @@ async def main():
         raise RuntimeError("Укажи API_ID и API_HASH в переменных окружения.")
 
     client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+    task_lock = asyncio.Lock()
 
     @client.on(events.NewMessage(outgoing=True))
     async def repeat_handler(event):
@@ -71,31 +81,42 @@ async def main():
             return
 
         count, delay, message = parsed
-        log.info("Запрос повторения: %s сообщений, задержка %s сек.", count, delay)
 
-        # Remove the command so only the requested messages remain in the chat.
-        try:
-            await event.delete()
-        except Exception:
-            log.warning("Не удалось удалить исходную команду.")
+        if task_lock.locked():
+            await event.reply("Уже выполняется другая задача повторения. Дождись её завершения.")
+            return
 
-        for index in range(count):
+        async with task_lock:
+            log.info(
+                "Запрос повторения: %s сообщений, задержка %s сек.",
+                count,
+                delay,
+            )
+
             try:
-                await client.send_message(event.chat_id, message)
-            except FloodWaitError as exc:
-                # Respect Telegram's server-provided wait; never try to bypass it.
-                wait_seconds = int(exc.seconds)
-                log.warning("Telegram попросил подождать %s сек.", wait_seconds)
-                await asyncio.sleep(wait_seconds)
-                await client.send_message(event.chat_id, message)
+                await event.delete()
             except Exception:
-                log.exception("Ошибка отправки сообщения %s из %s.", index + 1, count)
-                break
+                log.warning("Не удалось удалить исходную команду.")
 
-            if delay and index < count - 1:
-                await asyncio.sleep(delay)
+            for index in range(count):
+                try:
+                    await send_respecting_flood_wait(
+                        client,
+                        event.chat_id,
+                        message,
+                    )
+                except Exception:
+                    log.exception(
+                        "Ошибка отправки сообщения %s из %s.",
+                        index + 1,
+                        count,
+                    )
+                    break
 
-        log.info("Задача завершена.")
+                if delay and index < count - 1:
+                    await asyncio.sleep(delay)
+
+            log.info("Задача завершена.")
 
     await client.start()
     me = await client.get_me()
