@@ -22,8 +22,8 @@ PORT = int(os.getenv("PORT", "10000"))
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 
-# Public bot: modest anti-spam safeguards apply to every user.
-MAX_MESSAGES_PER_REQUEST = 20
+# Public bot: Each repeat command is capped at 200 messages.
+MAX_MESSAGES_PER_REQUEST = 200
 USER_COOLDOWN_SECONDS = 15
 
 COMMAND_RE = re.compile(
@@ -68,7 +68,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Пример: <soo=5>Привет</soo>\n"
         "С задержкой: <soo=5;delay=2>Привет</soo>\n"
         "Остановка своей задачи: <soostop>\n"
-        f"Ограничение общего доступа: до {MAX_MESSAGES_PER_REQUEST} сообщений за команду."
+        f"Максимум за одну команду: до {MAX_MESSAGES_PER_REQUEST} сообщений за команду."
     )
 
 
