@@ -160,9 +160,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "Не задан BOT_TOKEN. Добавь его в переменные окружения хостинга."
-        )
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class SetupHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = (
+                    "PIXEL CHAT AUTOMATION is deployed. "
+                    "Add BOT_TOKEN in Render Environment to activate the bot.\\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format_string, *args):
+                log.info("Setup page: " + format_string, *args)
+
+        log.warning("BOT_TOKEN is not configured; waiting for Render Environment setup.")
+        HTTPServer(("0.0.0.0", PORT), SetupHandler).serve_forever()
+        return
+
     if not RENDER_EXTERNAL_URL:
         raise RuntimeError(
             "Не найдена RENDER_EXTERNAL_URL. Приложение должно запускаться на Render."
