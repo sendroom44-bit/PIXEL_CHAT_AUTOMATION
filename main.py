@@ -4,17 +4,23 @@ import os
 import re
 
 from dotenv import load_dotenv
-from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError
+from telegram import Update
+from telegram.error import Forbidden, RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    ContextTypes,
+    MessageHandler,
+    CommandHandler,
+    filters,
+)
 
 load_dotenv()
 
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
-SESSION_NAME = os.getenv("SESSION_NAME", "pixel_chat_automation")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0"))
 
 COMMAND_RE = re.compile(
-    r"^<soo=(\\d+)(?:;\\s*delay=(\\d+(?:\\.\\d+)?))?>([\\s\\S]*?)</soo>$",
+    r"^<soo=(\d+)(?:;\s*delay=(\d+(?:\.\d+)?))?>([\s\S]*?)</soo>$",
     re.IGNORECASE,
 )
 
@@ -23,6 +29,8 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 log = logging.getLogger("pixel-chat-automation")
+
+active_tasks = {}
 
 
 def parse_command(text):
@@ -34,98 +42,120 @@ def parse_command(text):
     delay = float(match.group(2) or 0)
     message = match.group(3).strip()
 
-    if not message:
-        raise ValueError("Текст внутри <soo> не должен быть пустым.")
     if count < 1:
         raise ValueError("Количество должно быть положительным числом.")
-    if delay < 0:
-        raise ValueError("Задержка не может быть отрицательной.")
+    if not message:
+        raise ValueError("Текст внутри <soo> не должен быть пустым.")
 
     return count, delay, message
 
 
-async def send_respecting_flood_wait(client, chat_id, message):
-    while True:
-        try:
-            await client.send_message(chat_id, message)
-            return
-        except FloodWaitError as exc:
-            wait_seconds = max(1, int(exc.seconds))
-            log.warning(
-                "Telegram попросил подождать %s сек.; соблюдаю ожидание.",
-                wait_seconds,
-            )
-            await asyncio.sleep(wait_seconds)
+def is_admin(update):
+    return (
+        update.effective_user is not None
+        and update.effective_user.id == ADMIN_USER_ID
+    )
 
 
-async def main():
-    if not API_ID or not API_HASH:
-        raise RuntimeError("Укажи API_ID и API_HASH в переменных окружения.")
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await update.effective_message.reply_text(
+        "PIXEL CHAT AUTOMATION запущен.\n"
+        f"Твой Telegram ID: {user.id}\n"
+        "Команда: <soo=5>Привет</soo>\n"
+        "С задержкой: <soo=5;delay=2>Привет</soo>\n"
+        "Остановка: <soostop>"
+    )
 
-    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
-    task_lock = asyncio.Lock()
 
-    @client.on(events.NewMessage(outgoing=True))
-    async def repeat_handler(event):
-        raw = event.raw_text or ""
-        if not raw.lstrip().lower().startswith("<soo="):
-            return
-
-        try:
-            parsed = parse_command(raw)
-        except ValueError as exc:
-            await event.reply(str(exc))
-            return
-
-        if parsed is None:
-            return
-
-        count, delay, message = parsed
-
-        if task_lock.locked():
-            await event.reply("Уже выполняется другая задача повторения. Дождись её завершения.")
-            return
-
-        async with task_lock:
-            log.info(
-                "Запрос повторения: %s сообщений, задержка %s сек.",
-                count,
-                delay,
-            )
-
-            try:
-                await event.delete()
-            except Exception:
-                log.warning("Не удалось удалить исходную команду.")
-
-            for index in range(count):
+async def repeat_messages(chat_id, message, count, delay, bot):
+    sent = 0
+    try:
+        for index in range(count):
+            while True:
                 try:
-                    await send_respecting_flood_wait(
-                        client,
-                        event.chat_id,
-                        message,
-                    )
-                except Exception:
-                    log.exception(
-                        "Ошибка отправки сообщения %s из %s.",
-                        index + 1,
-                        count,
-                    )
+                    await bot.send_message(chat_id=chat_id, text=message)
+                    sent += 1
                     break
+                except RetryAfter as exc:
+                    wait_seconds = exc.retry_after
+                    if hasattr(wait_seconds, "total_seconds"):
+                        wait_seconds = wait_seconds.total_seconds()
+                    wait_seconds = max(1, float(wait_seconds))
+                    log.warning("Telegram попросил подождать %.1f сек.", wait_seconds)
+                    await asyncio.sleep(wait_seconds)
 
-                if delay and index < count - 1:
-                    await asyncio.sleep(delay)
+            if delay and index < count - 1:
+                await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+        log.info("Задача в чате %s остановлена после %s сообщений.", chat_id, sent)
+        raise
+    except (Forbidden, TelegramError):
+        log.exception("Telegram не разрешил продолжить отправку в чате %s.", chat_id)
+    finally:
+        active_tasks.pop(chat_id, None)
+        log.info("Задача в чате %s завершена: %s из %s.", chat_id, sent, count)
 
-            log.info("Задача завершена.")
 
-    await client.start()
-    me = await client.get_me()
-    log.info("PIXEL CHAT AUTOMATION запущен для аккаунта %s.", me.id)
-    await client.run_until_disconnected()
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    raw = message.text or ""
+    normalized = raw.strip().lower()
+    chat_id = update.effective_chat.id
+
+    if normalized == "<soostop>":
+        if not is_admin(update):
+            return
+        task = active_tasks.get(chat_id)
+        if task and not task.done():
+            task.cancel()
+            await message.reply_text("Останавливаю повторение.")
+        else:
+            await message.reply_text("Сейчас ничего не отправляется.")
+        return
+
+    if not raw.lstrip().lower().startswith("<soo="):
+        return
+    if not is_admin(update):
+        return
+
+    try:
+        parsed = parse_command(raw)
+    except ValueError as exc:
+        await message.reply_text(str(exc))
+        return
+
+    if parsed is None:
+        return
+
+    count, delay, text = parsed
+    existing = active_tasks.get(chat_id)
+    if existing and not existing.done():
+        await message.reply_text("В этом чате уже выполняется повторение. Используй <soostop> для остановки.")
+        return
+
+    task = asyncio.create_task(
+        repeat_messages(chat_id, text, count, delay, context.bot)
+    )
+    active_tasks[chat_id] = task
+    await message.reply_text(
+        f"Начал отправку: {count} сообщений. "
+        "Для остановки отправь <soostop>."
+    )
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Добавь BOT_TOKEN в переменные окружения.")
+    if not ADMIN_USER_ID:
+        raise RuntimeError("Добавь ADMIN_USER_ID в переменные окружения.")
+
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    log.info("PIXEL CHAT AUTOMATION запускается через Telegram Bot API.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("Остановка.")
+    main()
