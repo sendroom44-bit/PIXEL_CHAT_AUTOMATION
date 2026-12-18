@@ -8,9 +8,9 @@ from telegram import Update
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
+    CommandHandler,
     ContextTypes,
     MessageHandler,
-    CommandHandler,
     filters,
 )
 
@@ -18,6 +18,9 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "0"))
+PORT = int(os.getenv("PORT", "10000"))
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 
 COMMAND_RE = re.compile(
     r"^<soo=(\d+)(?:;\s*delay=(\d+(?:\.\d+)?))?>([\s\S]*?)</soo>$",
@@ -40,19 +43,22 @@ def parse_command(text):
 
     count = int(match.group(1))
     delay = float(match.group(2) or 0)
-    message = match.group(3).strip()
+    message_text = match.group(3).strip()
 
     if count < 1:
         raise ValueError("Количество должно быть положительным числом.")
-    if not message:
+    if delay < 0:
+        raise ValueError("Задержка не может быть отрицательной.")
+    if not message_text:
         raise ValueError("Текст внутри <soo> не должен быть пустым.")
 
-    return count, delay, message
+    return count, delay, message_text
 
 
 def is_admin(update):
     return (
-        update.effective_user is not None
+        ADMIN_USER_ID > 0
+        and update.effective_user is not None
         and update.effective_user.id == ADMIN_USER_ID
     )
 
@@ -60,21 +66,23 @@ def is_admin(update):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     await update.effective_message.reply_text(
-        "PIXEL CHAT AUTOMATION запущен.\n"
+        "PIXEL CHAT AUTOMATION подключён.\n"
         f"Твой Telegram ID: {user.id}\n"
-        "Команда: <soo=5>Привет</soo>\n"
+        "Добавь этот ID в переменную ADMIN_USER_ID в настройках хостинга, "
+        "чтобы включить управление.\n\n"
+        "Пример: <soo=5>Привет</soo>\n"
         "С задержкой: <soo=5;delay=2>Привет</soo>\n"
         "Остановка: <soostop>"
     )
 
 
-async def repeat_messages(chat_id, message, count, delay, bot):
+async def repeat_messages(chat_id, message_text, count, delay, bot):
     sent = 0
     try:
         for index in range(count):
             while True:
                 try:
-                    await bot.send_message(chat_id=chat_id, text=message)
+                    await bot.send_message(chat_id=chat_id, text=message_text)
                     sent += 1
                     break
                 except RetryAfter as exc:
@@ -82,7 +90,10 @@ async def repeat_messages(chat_id, message, count, delay, bot):
                     if hasattr(wait_seconds, "total_seconds"):
                         wait_seconds = wait_seconds.total_seconds()
                     wait_seconds = max(1, float(wait_seconds))
-                    log.warning("Telegram попросил подождать %.1f сек.", wait_seconds)
+                    log.warning(
+                        "Telegram попросил подождать %.1f сек.; соблюдаю ожидание.",
+                        wait_seconds,
+                    )
                     await asyncio.sleep(wait_seconds)
 
             if delay and index < count - 1:
@@ -128,14 +139,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if parsed is None:
         return
 
-    count, delay, text = parsed
+    count, delay, repeated_text = parsed
     existing = active_tasks.get(chat_id)
     if existing and not existing.done():
-        await message.reply_text("В этом чате уже выполняется повторение. Используй <soostop> для остановки.")
+        await message.reply_text(
+            "В этом чате уже выполняется повторение. "
+            "Отправь <soostop>, чтобы остановить его."
+        )
         return
 
     task = asyncio.create_task(
-        repeat_messages(chat_id, text, count, delay, context.bot)
+        repeat_messages(chat_id, repeated_text, count, delay, context.bot)
     )
     active_tasks[chat_id] = task
     await message.reply_text(
@@ -146,12 +160,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Добавь BOT_TOKEN в переменные окружения.")
+        raise RuntimeError(
+            "Не задан BOT_TOKEN. Добавь его в переменные окружения хостинга."
+        )
+    if not RENDER_EXTERNAL_URL:
+        raise RuntimeError(
+            "Не найдена RENDER_EXTERNAL_URL. Приложение должно запускаться на Render."
+        )
+
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    log.info("PIXEL CHAT AUTOMATION запускается через Telegram Bot API.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+    log.info("PIXEL CHAT AUTOMATION запускается через Telegram webhook.")
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path="telegram-webhook",
+        webhook_url=f"{RENDER_EXTERNAL_URL}/telegram-webhook",
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
